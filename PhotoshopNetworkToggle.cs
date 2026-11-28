@@ -6,6 +6,7 @@ using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 internal static class Program
 {
@@ -104,7 +105,7 @@ internal sealed class NetworkForm : Form
         layout.SetColumnSpan(toggle, 3);
         Controls.Add(layout);
 
-        selectedPath = DetectPhotoshop();
+        selectedPath = DetectPhotoshop(false);
         RefreshStatus();
         Activated += delegate { RefreshStatus(); };
         FormClosed += delegate
@@ -114,7 +115,7 @@ internal sealed class NetworkForm : Form
         };
     }
 
-    private static string DetectPhotoshop()
+    private static string DetectPhotoshop(bool selectFirst)
     {
         var candidates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var process in Process.GetProcessesByName("Photoshop"))
@@ -133,29 +134,74 @@ internal sealed class NetworkForm : Form
         }
         if (candidates.Count == 0)
         {
-            foreach (var folder in new[] { Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
-                                           Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86) })
+            foreach (var folder in new[] { Environment.SpecialFolder.ProgramFiles, Environment.SpecialFolder.ProgramFilesX86 })
             {
-                var adobe = Path.Combine(folder, "Adobe");
+                var programFiles = Environment.GetFolderPath(folder);
+                if (programFiles.Length > 0)
+                    FindInInstallFolder(Path.Combine(programFiles, "Adobe"), candidates);
+            }
+        }
+        if (candidates.Count == 0)
+        {
+            const string appPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\Photoshop.exe";
+            foreach (var hive in new[] { Registry.CurrentUser, Registry.LocalMachine })
+            {
                 try
                 {
-                    foreach (var directory in Directory.EnumerateDirectories(adobe, "*Photoshop*"))
+                    using (var key = hive.OpenSubKey(appPath))
                     {
-                        var executable = Path.Combine(directory, "Photoshop.exe");
+                        var executable = key == null ? null : key.GetValue(null) as string;
+                        executable = executable == null ? null : executable.Trim('"');
                         if (IsPhotoshop(executable))
                             candidates.Add(executable);
                     }
                 }
-                catch (IOException) { }
                 catch (UnauthorizedAccessException) { }
+                catch (System.Security.SecurityException) { }
             }
         }
-        if (candidates.Count == 1)
+        if (candidates.Count == 0)
+        {
+            foreach (var root in FixedDriveRoots())
+            {
+                foreach (var subfolder in new[] { "", "PS", "Adobe", "Photoshop", @"Program Files\Adobe", @"Program Files (x86)\Adobe" })
+                    FindInInstallFolder(Path.Combine(root, subfolder), candidates);
+            }
+        }
+        if (candidates.Count == 1 || selectFirst)
         {
             foreach (var candidate in candidates)
                 return candidate;
         }
         return null;
+    }
+
+    private static IEnumerable<string> FixedDriveRoots()
+    {
+        foreach (var drive in DriveInfo.GetDrives())
+        {
+            if (drive.DriveType == DriveType.Fixed && drive.IsReady)
+                yield return drive.RootDirectory.FullName;
+        }
+    }
+
+    private static void FindInInstallFolder(string folder, HashSet<string> candidates)
+    {
+        var executable = Path.Combine(folder, "Photoshop.exe");
+        if (IsPhotoshop(executable))
+            candidates.Add(executable);
+
+        try
+        {
+            foreach (var directory in Directory.EnumerateDirectories(folder, "*Photoshop*"))
+            {
+                executable = Path.Combine(directory, "Photoshop.exe");
+                if (IsPhotoshop(executable))
+                    candidates.Add(executable);
+            }
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
     }
 
     private static bool IsPhotoshop(string executable)
@@ -164,19 +210,17 @@ internal sealed class NetworkForm : Form
             StringComparison.OrdinalIgnoreCase);
     }
 
-    private static string SearchFixedDrives(CancellationToken cancellation)
+    private static string SearchFixedDrives(CancellationToken cancellation, IProgress<string> progress)
     {
-        var detected = DetectPhotoshop();
+        var detected = DetectPhotoshop(true);
         if (detected != null)
             return detected;
 
-        foreach (var drive in DriveInfo.GetDrives())
+        foreach (var root in FixedDriveRoots())
         {
             cancellation.ThrowIfCancellationRequested();
-            if (drive.DriveType != DriveType.Fixed || !drive.IsReady)
-                continue;
-
-            var executable = SearchDirectory(drive.RootDirectory.FullName, cancellation);
+            progress.Report(root);
+            var executable = SearchDirectory(root, cancellation);
             if (executable != null)
                 return executable;
         }
@@ -228,12 +272,16 @@ internal sealed class NetworkForm : Form
         {
             searchCancellation = cancellation;
             search.Text = "取消搜索";
-            browse.Enabled = false;
             toggle.Enabled = false;
-            status.Text = "正在搜索 Photoshop.exe…";
+            status.Text = "正在检查常见安装位置…";
+            var progress = new Progress<string>(root =>
+            {
+                if (searchCancellation == cancellation && !cancellation.IsCancellationRequested)
+                    status.Text = "正在扫描 " + root + "，也可以手动选择 Photoshop.exe。";
+            });
             try
             {
-                var found = await Task.Run(() => SearchFixedDrives(cancellation.Token), cancellation.Token);
+                var found = await Task.Run(() => SearchFixedDrives(cancellation.Token, progress), cancellation.Token);
                 cancellation.Token.ThrowIfCancellationRequested();
                 if (found != null)
                 {
@@ -247,7 +295,7 @@ internal sealed class NetworkForm : Form
             }
             catch (OperationCanceledException)
             {
-                searchNotice = "搜索已取消。";
+                searchNotice = IsPhotoshop(selectedPath) ? null : "搜索已取消。";
             }
             catch (Exception ex)
             {
@@ -337,6 +385,9 @@ internal sealed class NetworkForm : Form
 
     private void Browse(object sender, EventArgs e)
     {
+        if (searchCancellation != null)
+            searchCancellation.Cancel();
+
         using (var dialog = new OpenFileDialog
         {
             Title = "选择 Photoshop.exe",
