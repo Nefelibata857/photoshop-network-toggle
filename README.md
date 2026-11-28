@@ -4,7 +4,7 @@ Windows 10 / 11 小工具，用一个按钮阻止或恢复所选 Photoshop 程�
 
 ## 使用方法
 
-1. 下载入口迁移中，旧版 Release 直链已停用。取得安装包后，双击运行 `PhotoshopNetworkToggle.exe`。修改 Windows 防火墙规则需要在 UAC 提示中授予管理员权限。
+1. 前往 [Windows 下载页](https://photoshop-network-toggle-download.vercel.app/)，登录 GitHub 并完成 Star 校验后下载 `PhotoshopNetworkToggle.exe`。下载链接在当前浏览器内有效两分钟。修改 Windows 防火墙规则需要在 UAC 提示中授予管理员权限。
 2. 工具启动时会检查正在运行的 Photoshop、Windows 注册的程序路径，以及各固定磁盘的常见安装目录（包括 `PS` 和 `Adobe`）。点击「自动搜索」会优先使用这些位置中的匹配项，找不到时再逐个扫描固定磁盘。搜索时会显示正在扫描的磁盘，可以取消或点击「手动选择…」指定目标版本。
 3. 点击「断开联网」。规则会在关闭工具、重启电脑后继续保留。
 4. 重新打开工具并点击「恢复联网」，即可移除工具创建的阻止规则。卸载工具前也可用此方法清除规则。
