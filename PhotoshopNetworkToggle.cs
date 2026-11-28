@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 internal static class Program
@@ -46,9 +48,12 @@ internal sealed class NetworkForm : Form
     private const int AllProfiles = 0x7fffffff;
     private readonly Label status = new Label();
     private readonly TextBox path = new TextBox();
+    private readonly Button search = new Button();
     private readonly Button browse = new Button();
     private readonly Button toggle = new Button();
     private string selectedPath;
+    private CancellationTokenSource searchCancellation;
+    private string searchNotice;
 
     internal NetworkForm()
     {
@@ -64,10 +69,11 @@ internal sealed class NetworkForm : Form
         {
             Dock = DockStyle.Fill,
             Padding = new Padding(16),
-            ColumnCount = 2,
+            ColumnCount = 3,
             RowCount = 3
         };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -79,7 +85,10 @@ internal sealed class NetworkForm : Form
         path.Dock = DockStyle.Fill;
         path.ReadOnly = true;
         path.AccessibleName = "Photoshop 程序路径";
-        browse.Text = "选择程序…";
+        search.Text = "自动搜索";
+        search.AutoSize = true;
+        search.Click += Search;
+        browse.Text = "手动选择…";
         browse.AutoSize = true;
         browse.Click += Browse;
         toggle.AutoSize = true;
@@ -87,16 +96,22 @@ internal sealed class NetworkForm : Form
         toggle.Margin = new Padding(3, 12, 3, 3);
         toggle.Click += Toggle;
         layout.Controls.Add(status, 0, 0);
-        layout.SetColumnSpan(status, 2);
+        layout.SetColumnSpan(status, 3);
         layout.Controls.Add(path, 0, 1);
-        layout.Controls.Add(browse, 1, 1);
+        layout.Controls.Add(search, 1, 1);
+        layout.Controls.Add(browse, 2, 1);
         layout.Controls.Add(toggle, 0, 2);
-        layout.SetColumnSpan(toggle, 2);
+        layout.SetColumnSpan(toggle, 3);
         Controls.Add(layout);
 
         selectedPath = DetectPhotoshop();
         RefreshStatus();
         Activated += delegate { RefreshStatus(); };
+        FormClosed += delegate
+        {
+            if (searchCancellation != null)
+                searchCancellation.Cancel();
+        };
     }
 
     private static string DetectPhotoshop()
@@ -122,14 +137,17 @@ internal sealed class NetworkForm : Form
                                            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86) })
             {
                 var adobe = Path.Combine(folder, "Adobe");
-                if (!Directory.Exists(adobe))
-                    continue;
-                foreach (var directory in Directory.GetDirectories(adobe, "*Photoshop*"))
+                try
                 {
-                    var executable = Path.Combine(directory, "Photoshop.exe");
-                    if (IsPhotoshop(executable))
-                        candidates.Add(executable);
+                    foreach (var directory in Directory.EnumerateDirectories(adobe, "*Photoshop*"))
+                    {
+                        var executable = Path.Combine(directory, "Photoshop.exe");
+                        if (IsPhotoshop(executable))
+                            candidates.Add(executable);
+                    }
                 }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
             }
         }
         if (candidates.Count == 1)
@@ -144,6 +162,107 @@ internal sealed class NetworkForm : Form
     {
         return File.Exists(executable) && string.Equals(Path.GetFileName(executable), "Photoshop.exe",
             StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string SearchFixedDrives(CancellationToken cancellation)
+    {
+        var detected = DetectPhotoshop();
+        if (detected != null)
+            return detected;
+
+        foreach (var drive in DriveInfo.GetDrives())
+        {
+            cancellation.ThrowIfCancellationRequested();
+            if (drive.DriveType != DriveType.Fixed || !drive.IsReady)
+                continue;
+
+            var executable = SearchDirectory(drive.RootDirectory.FullName, cancellation);
+            if (executable != null)
+                return executable;
+        }
+        return null;
+    }
+
+    private static string SearchDirectory(string root, CancellationToken cancellation)
+    {
+        var pending = new Stack<string>();
+        pending.Push(root);
+        while (pending.Count > 0)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            var directory = pending.Pop();
+            try
+            {
+                var executable = Path.Combine(directory, "Photoshop.exe");
+                if (IsPhotoshop(executable))
+                    return executable;
+
+                foreach (var child in Directory.EnumerateDirectories(directory))
+                {
+                    cancellation.ThrowIfCancellationRequested();
+                    try
+                    {
+                        if ((File.GetAttributes(child) & FileAttributes.ReparsePoint) == 0)
+                            pending.Push(child);
+                    }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+        return null;
+    }
+
+    private async void Search(object sender, EventArgs e)
+    {
+        if (searchCancellation != null)
+        {
+            searchCancellation.Cancel();
+            search.Enabled = false;
+            return;
+        }
+
+        using (var cancellation = new CancellationTokenSource())
+        {
+            searchCancellation = cancellation;
+            search.Text = "取消搜索";
+            browse.Enabled = false;
+            toggle.Enabled = false;
+            status.Text = "正在搜索 Photoshop.exe…";
+            try
+            {
+                var found = await Task.Run(() => SearchFixedDrives(cancellation.Token), cancellation.Token);
+                cancellation.Token.ThrowIfCancellationRequested();
+                if (found != null)
+                {
+                    selectedPath = found;
+                    searchNotice = "已找到 Photoshop，确认路径后即可断开联网。";
+                }
+                else
+                {
+                    searchNotice = "未找到 Photoshop.exe，可以手动选择安装位置。";
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                searchNotice = "搜索已取消。";
+            }
+            catch (Exception ex)
+            {
+                searchNotice = "自动搜索失败。可以手动选择 Photoshop.exe。\r\n" + ex.Message;
+            }
+            finally
+            {
+                searchCancellation = null;
+                if (!IsDisposed)
+                {
+                    search.Text = "自动搜索";
+                    RefreshStatus();
+                }
+            }
+        }
     }
 
     private static dynamic Firewall()
@@ -176,18 +295,22 @@ internal sealed class NetworkForm : Form
 
     private void RefreshStatus()
     {
+        if (searchCancellation != null)
+            return;
+
         try
         {
             dynamic firewall = Firewall();
             dynamic rule = FindRule(firewall.Rules);
             bool hasRule = rule != null;
             path.Text = hasRule ? (string)rule.ApplicationName : selectedPath ?? "";
+            search.Enabled = !hasRule;
             browse.Enabled = !hasRule;
             toggle.Enabled = hasRule || IsPhotoshop(selectedPath);
             toggle.Text = hasRule ? "恢复联网" : "断开联网";
             status.Text = hasRule
                 ? ((bool)rule.Enabled ? "已添加出站阻止规则。" : "出站阻止规则已被禁用。")
-                : (toggle.Enabled ? "工具未封锁 Photoshop 的出站连接。" : "请选择要控制的 Photoshop.exe。");
+                : searchNotice ?? (toggle.Enabled ? "工具未封锁 Photoshop 的出站连接。" : "请自动搜索或手动选择 Photoshop.exe。");
 
             if (hasRule && (bool)rule.Enabled)
             {
@@ -205,6 +328,8 @@ internal sealed class NetworkForm : Form
         catch (Exception ex)
         {
             status.Text = "无法读取 Windows 防火墙状态。\r\n" + ex.Message;
+            search.Enabled = true;
+            browse.Enabled = true;
             toggle.Text = "断开联网";
             toggle.Enabled = false;
         }
@@ -215,18 +340,23 @@ internal sealed class NetworkForm : Form
         using (var dialog = new OpenFileDialog
         {
             Title = "选择 Photoshop.exe",
+            InitialDirectory = IsPhotoshop(selectedPath) ? Path.GetDirectoryName(selectedPath) : "",
             Filter = "Photoshop (Photoshop.exe)|Photoshop.exe",
             CheckFileExists = true
         })
         {
             if (dialog.ShowDialog(this) == DialogResult.OK && IsPhotoshop(dialog.FileName))
+            {
                 selectedPath = dialog.FileName;
+                searchNotice = null;
+            }
         }
         RefreshStatus();
     }
 
     private void Toggle(object sender, EventArgs e)
     {
+        searchNotice = null;
         try
         {
             dynamic firewall = Firewall();
